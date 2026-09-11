@@ -66,8 +66,8 @@ app = FastAPI(
     version="1.0.0",
 )
 
-# Allows your future Streamlit frontend to call FastAPI locally.
-# Add your real HTTPS domain here when deploying.
+# Allows our future Streamlit frontend to call FastAPI locally.
+# Add real HTTPS domain here when deploying.
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
