@@ -8,6 +8,7 @@ import requests
 
 from psycopg import connect
 from psycopg.rows import dict_row
+from psycopg_pool import ConnectionPool
 
 
 from typing import Annotated, Any, Dict, Optional, TypedDict
@@ -22,6 +23,7 @@ from langchain_core.messages import AIMessage, BaseMessage, SystemMessage
 from langchain_core.tools import tool
 from langchain_groq import ChatGroq
 from langchain_postgres import PGEngine, PGVectorStore
+from langchain_core.runnables import RunnableConfig
 
 from langgraph.checkpoint.postgres import PostgresSaver
 from langgraph.graph import START, StateGraph
@@ -91,6 +93,24 @@ pdf_vector_store = PGVectorStore.create_sync(
 )
 
 _THREAD_METADATA: Dict[str, dict] = {}
+
+def _get_thread_filename(thread_id) -> str:
+    if not thread_id:
+        return ""
+    key = str(thread_id)
+    cached = _THREAD_METADATA.get(key, {}).get("filename")
+    if cached:
+        return cached
+    with pool.connection() as c:
+        row = c.execute(
+            "SELECT langchain_metadata->>'source_file' AS f "
+            "FROM document_chunks WHERE thread_id = %s LIMIT 1",
+            (key,),
+        ).fetchone()
+    name = (row or {}).get("f") or ""
+    if name:
+        _THREAD_METADATA[key] = {"filename": name}
+    return name
 
 def _get_retriever(thread_id: Optional[str]):
     """
@@ -261,6 +281,8 @@ def get_stock_price(symbol: str) -> dict:
     using Alpha Vantage. Returns price data or a descriptive error.
     """
 
+    symbol = symbol.upper().strip()   # "aaple" and "AAPLE" share same cache.
+
     cached = _stock_price_cache.get(symbol)
     if cached:
         result, timestamp = cached
@@ -270,26 +292,22 @@ def get_stock_price(symbol: str) -> dict:
         return {"error": "ALPHA_VANTAGE_API_KEY is not configured on the server."}
  
     try:
-        url = (
-            f"https://www.alphavantage.co/query"
-            f"?function=GLOBAL_QUOTE&symbol={symbol}&apikey={API_KEY}"
+        r = requests.get(
+            "https://www.alphavantage.co/query",
+            params={"function": "GLOBAL_QUOTE", "symbol": symbol, "apikey": API_KEY},
+            timeout=10,
         )
 
-        # Calling API
-        r = requests.get(url, timeout=10)
         r.raise_for_status()
-
         data = r.json()
 
-        # Extracting Stock data
+        # Rate limits arrive as "Information"/"Note", not as an empty quote
+        if "Information" in data or "Note" in data:
+            return {"error": "Stock data provider rate limit reached. Try again in a minute."}
+
         quote = data.get("Global Quote", {})
         if not quote:
-            return {
-                "error": (
-                    f"No data found for symbol '{symbol}'. "
-                    "Check the ticker or try again later."
-                )
-            }
+            return {"error": f"No data found for symbol '{symbol}'."}
  
         result = {
             "symbol": quote.get("01. symbol", symbol),
@@ -308,10 +326,10 @@ def get_stock_price(symbol: str) -> dict:
  
     except requests.Timeout:
         return {"error": "Request timed out while fetching stock data. Try again."}
-    except requests.RequestException as e:
-        return {"error": f"Network error fetching stock data: {str(e)}"}
-    except Exception as e:
-        return {"error": f"Unexpected error: {str(e)}"}
+    except requests.RequestException:
+        return {"error": "Could not reach the stock data provider. Try again."}
+    except Exception:
+        return {"error": "Unexpected error fetching stock data."}
 
 
 def validate_trade_params(symbol: str, quantity: int) -> str | None:
@@ -395,12 +413,14 @@ def sell_stock(symbol: str, quantity: int) -> dict:
  
  
 @tool
-def rag_tool(query: str, thread_id: Optional[str] = None) -> dict:
+def rag_tool(query: str, config: RunnableConfig) -> dict:
     """
     Retrieve relevant information from the uploaded PDF for this chat thread.
     Always include the thread_id when calling this tool.
     Returns source page numbers alongside the extracted context.
     """
+
+    thread_id = config.get("configurable", {}).get("thread_id")
     retriever = _get_retriever(thread_id)
     if retriever is None:
         return {
@@ -421,7 +441,7 @@ def rag_tool(query: str, thread_id: Optional[str] = None) -> dict:
         "query": query,
         "context": context,
         "metadata": metadata,
-        "source_file": _THREAD_METADATA.get(str(thread_id), {}).get("filename"),
+        "source_file": _get_thread_filename(thread_id),
     }
  
  
@@ -471,10 +491,7 @@ def chat_node(state: ChatState, config=None):
             "tool_call_count": 0,
         }
  
-    uploaded_filename = (
-        state.get("uploaded_filename", "")
-        or _THREAD_METADATA.get(str(thread_id), {}).get("filename", "")
-    )
+    uploaded_filename = state.get("uploaded_filename", "") or _get_thread_filename(thread_id)
  
     doc_hint = (
         f"A PDF named '{uploaded_filename}' is indexed for this thread. "
@@ -535,13 +552,15 @@ DATABASE_URL = os.getenv("DATABASE_URL")
 if not DATABASE_URL:
     raise RuntimeError("DATABASE_URL is missing from your .env file.")
  
-conn = connect(
+pool = ConnectionPool(
     DATABASE_URL,
-    autocommit=True,
-    row_factory=dict_row,
+    min_size=1,
+    max_size=5,
+    kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row},
+    check=ConnectionPool.check_connection,   # drops dead connections after Neon suspends
+    open=True,
 )
-
-checkpointer = PostgresSaver(conn)
+checkpointer = PostgresSaver(pool)
 
 # Creates the checkpoint tables (checkpoints, checkpoint_writes, etc.) 
 checkpointer.setup()
